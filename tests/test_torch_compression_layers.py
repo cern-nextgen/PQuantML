@@ -27,6 +27,7 @@ from pquant.layers import (  # noqa: E402
     PQConv1d,
     PQConv2d,
     PQDense,
+    PQLayerNorm,
     PQWeightBiasBase,
     add_compression_layers,
     apply_final_compression,
@@ -2146,3 +2147,18 @@ def test_row_wise_quantization_non_power_of_two_width(config_pdp, granularity):
     assert torch.all((xq - x).abs() <= step_x / 2)
     assert torch.all((layer.weight[:, 8:] != 0) == per_block)
     torch.testing.assert_close(layer(x), F.linear(xq, layer.weight))
+
+
+def test_layernorm_without_affine_params(config_pdp):
+    config_pdp.pruning_parameters.enable_pruning = False
+    config_pdp.quantization_parameters.enable_quantization = True
+    model = nn.Sequential(nn.LayerNorm(8, elementwise_affine=False))
+    model = add_compression_layers(model, config_pdp)
+
+    out = model(torch.randn(4, 8))
+
+    assert isinstance(model[0], PQLayerNorm)
+    assert model[0].weight is None and model[0].bias is None
+    assert model[0].quantize_input
+    assert model[0].get_input_quantization_bits() == (0, 0, 7)
+    assert out.shape == (4, 8)
