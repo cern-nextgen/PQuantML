@@ -1118,7 +1118,7 @@ class PQLayerNorm(nn.LayerNorm):
             is_data=False,
             granularity=self.weight_quant_granularity,
             place="weight",
-            shape=self._weight.shape,
+            shape=None if self._weight is None else self._weight.shape,
             block_size=self.block_size,
             dynamic_data_mode=self.dynamic_data_mode,
         )
