@@ -2065,9 +2065,9 @@ def post_pretrain_functions(model, config):
             ),
         ):
             layer.post_pre_train_function()
-    if config.pruning_parameters.pruning_method == "pdp" or (
+    if config.pruning_parameters.enable_pruning and (config.pruning_parameters.pruning_method == "pdp" or (
         config.pruning_parameters.pruning_method == "wanda" and config.pruning_parameters.calculate_pruning_budget
-    ):
+    )):
         _pdp_setup(model, config)
 
 
@@ -2079,7 +2079,9 @@ def _pdp_setup(model, config):
     global_weights = ops.concatenate([ops.ravel(layer.kernel) for layer in _iter_weight_layers(model)])
     abs_global_weights = ops.abs(global_weights)
     global_weight_topk, _ = ops.top_k(abs_global_weights, ops.size(abs_global_weights))
-    threshold = global_weight_topk[int((1 - config.pruning_parameters.sparsity) * float(ops.size(global_weight_topk)))]
+    num_weights = int(ops.size(global_weight_topk))
+    threshold_idx = min(int((1 - config.pruning_parameters.sparsity) * float(num_weights)), num_weights - 1)
+    threshold = global_weight_topk[threshold_idx]
     global_weights_below_threshold = ops.where(abs_global_weights < threshold, 1, 0)
     idx = 0
     for layer in _iter_weight_layers(model):

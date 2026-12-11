@@ -2287,3 +2287,28 @@ def test_layer_type_checkpoint_save_load(tmp_path, layer_type, use_hgq):
 
     for orig, w in zip(original_weights, model.weights):
         np.testing.assert_array_equal(orig, np.array(w), err_msg=f"[{layer_type}] Checkpoint weight mismatch: {w.name}")
+
+
+def test_pdp_setup_zero_sparsity(config_pdp):
+    config_pdp.pruning_parameters.sparsity = 0.0
+    inputs = keras.Input(shape=(IN_FEATURES,))
+    outputs = Dense(OUT_FEATURES)(inputs)
+    model = keras.Model(inputs, outputs)
+    model = add_compression_layers(model, config_pdp, (BATCH_SIZE, IN_FEATURES))
+    post_pretrain_functions(model, config_pdp)
+
+    for layer in model.layers:
+        if isinstance(layer, PQDense):
+            assert float(layer.pruning_layer.init_r) == 0.0
+            assert float(layer.pruning_layer.sparsity) == 0.0
+
+
+def test_post_pretrain_skips_pdp_setup_when_pruning_disabled(config_pdp):
+    config_pdp.pruning_parameters.enable_pruning = False
+    inputs = keras.Input(shape=(IN_FEATURES,))
+    outputs = Dense(OUT_FEATURES)(inputs)
+    model = keras.Model(inputs, outputs)
+    model = add_compression_layers(model, config_pdp, (BATCH_SIZE, IN_FEATURES))
+    with patch("pquant.core.keras.layers._pdp_setup") as mock_pdp_setup:
+        post_pretrain_functions(model, config_pdp)
+    mock_pdp_setup.assert_not_called()
