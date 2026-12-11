@@ -1,4 +1,5 @@
 import os
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -2146,3 +2147,24 @@ def test_row_wise_quantization_non_power_of_two_width(config_pdp, granularity):
     assert torch.all((xq - x).abs() <= step_x / 2)
     assert torch.all((layer.weight[:, 8:] != 0) == per_block)
     torch.testing.assert_close(layer(x), F.linear(xq, layer.weight))
+
+
+def test_pdp_setup_zero_sparsity(config_pdp):
+    config_pdp.pruning_parameters.sparsity = 0.0
+    model = nn.Sequential(Linear(IN_FEATURES, OUT_FEATURES))
+    model = add_compression_layers(model, config_pdp, (BATCH_SIZE, IN_FEATURES))
+    post_pretrain_functions(model, config_pdp)
+
+    for layer in model.modules():
+        if isinstance(layer, PQDense):
+            assert float(layer.pruning_layer.init_r) == 0.0
+            assert float(layer.pruning_layer.sparsity) == 0.0
+
+
+def test_post_pretrain_skips_pdp_setup_when_pruning_disabled(config_pdp):
+    config_pdp.pruning_parameters.enable_pruning = False
+    model = nn.Sequential(Linear(IN_FEATURES, OUT_FEATURES))
+    model = add_compression_layers(model, config_pdp, (BATCH_SIZE, IN_FEATURES))
+    with patch("pquant.core.torch.layers._pdp_setup") as mock_pdp_setup:
+        post_pretrain_functions(model, config_pdp)
+    mock_pdp_setup.assert_not_called()
