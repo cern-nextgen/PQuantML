@@ -1729,9 +1729,9 @@ def post_pretrain_functions(model, config, train_loader=None, loss_function=None
                 layer.pruning_layer.pre_finetune_function()  # So mask is not updated during training anymore
                 idx += 1
         return
-    if config.pruning_parameters.pruning_method == "pdp" or (
+    if config.pruning_parameters.enable_pruning and (config.pruning_parameters.pruning_method == "pdp" or (
         config.pruning_parameters.pruning_method == "wanda" and config.pruning_parameters.calculate_pruning_budget
-    ):
+    )):
         _pdp_setup(model, config)
 
 
@@ -1745,7 +1745,9 @@ def _pdp_setup(model, config):
     )
     abs_global_weights = torch.abs(global_weights)
     global_weight_topk, _ = torch.topk(abs_global_weights, abs_global_weights.numel())
-    threshold = global_weight_topk[int((1 - config.pruning_parameters.sparsity) * global_weight_topk.numel())]
+    num_weights = global_weight_topk.numel()
+    threshold_idx = min(int((1 - config.pruning_parameters.sparsity) * num_weights), num_weights - 1)
+    threshold = global_weight_topk[threshold_idx]
     global_weights_below_threshold = torch.where(abs_global_weights < threshold, 1, 0)
     idx = 0
     for layer in model.modules():
