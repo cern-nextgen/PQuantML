@@ -40,6 +40,7 @@ class Quantizer(nn.Module):
         shape=None,
         block_size=128,
         dynamic_data_mode=DynamicDataMode.NEVER,
+        batch_dim: int = 0,
     ):
         super().__init__()
 
@@ -68,6 +69,7 @@ class Quantizer(nn.Module):
             self.is_data,
             granularity=self.granularity,
             gamma=hgq_gamma,
+            batch_dim=batch_dim,
         )
         self.is_pretraining = True
         self.hgq_gamma = hgq_gamma
@@ -253,7 +255,16 @@ class Quantizer(nn.Module):
 
 
 def create_quantizer(
-    k, i, f, overflow, round_mode, is_heterogeneous, is_data, granularity=QuantizationGranularity.PER_WEIGHT, gamma=1e-8
+    k,
+    i,
+    f,
+    overflow,
+    round_mode,
+    is_heterogeneous,
+    is_data,
+    granularity=QuantizationGranularity.PER_WEIGHT,
+    gamma=1e-8,
+    batch_dim: int = 0,
 ):
     if is_heterogeneous:
         return HGQQuantizer(
@@ -267,6 +278,7 @@ def create_quantizer(
             gamma=gamma,
             # hgq's defaults: data lanes let their WRAP integer bits decay 0.01 per step, weights track exactly
             i_decay_speed=0.01 if is_data else float("inf"),
+            batch_dim=batch_dim,
         )
     else:
         return get_fixed_quantizer(round_mode=round_mode, overflow_mode=overflow)
