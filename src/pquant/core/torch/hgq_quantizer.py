@@ -88,6 +88,7 @@ class HGQQuantizer(nn.Module):
         scaler=None,
         qnoise_factor: float | None = None,
         affine=None,
+        batch_dim: int = 0,
     ):
         super().__init__()
         assert int(k0) in (0, 1), f"k0 must be 0 or 1, got {k0}"
@@ -108,6 +109,7 @@ class HGQQuantizer(nn.Module):
         self.scaler = scaler
         self.qnoise_factor = qnoise_factor
         self.affine = affine
+        self.batch_dim = batch_dim
 
         # Set during build()
         self.homogeneous_axis: tuple[int, ...] = ()
@@ -161,7 +163,12 @@ class HGQQuantizer(nn.Module):
         if self.granularity == QuantizationGranularity.PER_TENSOR:
             return tuple(range(ndim))
         if self.granularity == QuantizationGranularity.PER_WEIGHT:
-            return (0,) if self.is_data else ()
+            if not self.is_data:
+                return ()
+            resolved_dim = self.batch_dim if self.batch_dim >= 0 else ndim + self.batch_dim
+            if not 0 <= resolved_dim < ndim:
+                raise ValueError(f"batch_dim {self.batch_dim} out of range for ndim {ndim}")
+            return (resolved_dim,)
         if self.granularity == QuantizationGranularity.PER_CHANNEL:
             raise ValueError("per_channel granularity is not supported for HGQ. Use 'per_tensor' or 'per_weight'.")
         raise ValueError(f"Unsupported granularity: {self.granularity}")

@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.common_types import _size_1_t, _size_2_t
 
-from pquant.core.torch.activations import PQActivation, PQSoftmax
+from pquant.core.torch.activations import PQActivation, PQSoftmax, per_sample_shape
 from pquant.core.torch.quantizer import Quantizer, _mark_final_compression_done, _register_final_compression_flag
 from pquant.core.torch.utils import get_pruning_layer
 
@@ -57,6 +57,7 @@ class PQWeightBiasBase(nn.Module):
         in_quant_granularity=None,
         bias_quant_granularity=None,
         out_quant_granularity=None,
+        batch_dim: int = 0,
         *args,
         **kwargs,
     ):
@@ -92,6 +93,7 @@ class PQWeightBiasBase(nn.Module):
         self.out_quant_granularity = out_quant_granularity if out_quant_granularity is not None else self.granularity
         _register_final_compression_flag(self)
         self.built = False
+        self.batch_dim = batch_dim
         self.parallelization_factor = -1
         self.hgq_beta = config.quantization_parameters.hgq_beta
         self.input_shape = None
@@ -120,6 +122,7 @@ class PQWeightBiasBase(nn.Module):
                 place="datalane",
                 block_size=self.block_size,
                 dynamic_data_mode=self.dynamic_data_mode,
+                batch_dim=self.batch_dim,
             )
         self.weight_quantizer = Quantizer(
             k=self.k_weight,
@@ -165,14 +168,18 @@ class PQWeightBiasBase(nn.Module):
                 place="datalane",
                 block_size=self.block_size,
                 dynamic_data_mode=self.dynamic_data_mode,
+                batch_dim=self.batch_dim,
             )
 
-        self.n_parallel = math.prod(tuple(input_shape)[1:-1])
-        self.parallelization_factor = self.parallelization_factor if self.parallelization_factor > 0 else self.n_parallel
+        self.input_shape = per_sample_shape(input_shape, self.batch_dim)
+        self._init_parallelization()
         self.built = True
-        self.input_shape = (1,) + input_shape[1:]
         # The quantizers were created after any model.train()/eval() call, so hand them the layer's current mode.
         self.train(self.training)
+
+    def _init_parallelization(self):
+        self.n_parallel = math.prod(self.input_shape[:-1])
+        self.parallelization_factor = self.parallelization_factor if self.parallelization_factor > 0 else self.n_parallel
 
     def get_weight_quantization_bits(self):
         return self.weight_quantizer.get_quantization_bits()
@@ -220,11 +227,11 @@ class PQWeightBiasBase(nn.Module):
 
     def _masked_weight_bits(self, bw_ker):
         """Zero the bit counts of weights that are pruned away or below the quantization step size."""
-        bw_ker = bw_ker * self.pruning_layer.get_hard_mask()
+        bw_ker = bw_ker * self.pruning_layer.get_hard_mask().to(bw_ker.device)
         _, _, f = self.get_weight_quantization_bits()
         f = self.weight_quantizer.expand_bits(f, self._weight.shape)
-        quantization_step_size = 2 ** (-f - 1)
-        step_size_mask = (torch.abs(self._weight) > quantization_step_size).float()
+        quantization_step_size = (2 ** (-f - 1)).to(self._weight.device)
+        step_size_mask = (torch.abs(self._weight) > quantization_step_size).float().to(bw_ker.device)
         return bw_ker * step_size_mask
 
     def hgq_loss(self):
@@ -297,6 +304,7 @@ class PQDense(PQWeightBiasBase, nn.Linear):
         in_quant_granularity=None,
         bias_quant_granularity=None,
         out_quant_granularity=None,
+        batch_dim: int = 0,
         **kwargs,
     ):
         super().__init__(
@@ -318,6 +326,7 @@ class PQDense(PQWeightBiasBase, nn.Linear):
             in_quant_granularity=in_quant_granularity,
             bias_quant_granularity=bias_quant_granularity,
             out_quant_granularity=out_quant_granularity,
+            batch_dim=batch_dim,
             **kwargs,
         )
         self.in_features = in_features
@@ -386,22 +395,29 @@ class PQConvBase(PQWeightBiasBase):
 
     conv_bits_fn = None  # F.conv1d / F.conv2d, set by the subclasses
 
+    def _init_parallelization(self):
+        # Leave parallelization_factor unset (-1) so ebops counts all spatial output positions.
+        self.n_parallel = None
+
     def ebops(self, include_mask=False):
         bw_inp = self.input_quantizer.get_total_bits(self.input_shape)
         bw_ker = self.weight_quantizer.get_total_bits(self._weight.shape)
         if include_mask:
             bw_ker = self._masked_weight_bits(bw_ker)
-        if self.parallelization_factor < 0:
-            ebops = torch.sum(
-                self.conv_bits_fn(bw_inp, bw_ker, stride=self.stride, padding=self.padding, dilation=self.dilation)
-            )
-        else:
-            spatial_axes = tuple(range(2, 2 + len(self.kernel_size)))
-            bw_inp = torch.amax(bw_inp, dim=(0,) + spatial_axes)
-            bw_ker = torch.sum(bw_ker, dim=spatial_axes)
-            ebops = torch.sum(bw_inp[None, :] * bw_ker)
+        conv_bits = self.conv_bits_fn(
+            bw_inp,
+            bw_ker,
+            stride=self.stride,
+            padding=self.padding,
+            dilation=self.dilation,
+            groups=self.groups,
+        )
+        ebops = torch.sum(conv_bits)
+        if self.parallelization_factor > 0:
+            n_parallel = math.prod(conv_bits.shape[-len(self.kernel_size) :])
+            ebops = ebops * self.parallelization_factor / n_parallel
         if self._bias is not None:
-            size = float(math.prod(self.input_shape))
+            size = float(conv_bits.numel())
             bw_bias = self.bias_quantizer.get_total_bits(self._bias.shape)
             ebops += torch.mean(bw_bias) * size
         return ebops
@@ -575,10 +591,10 @@ class PQConv1d(PQConvBase, nn.Conv1d):
     conv_bits_fn = staticmethod(F.conv1d)
 
 
-def add_compression_layers(model, config, input_shape=None, add_missing_quantizers=False):
+def add_compression_layers(model, config, input_shape=None, add_missing_quantizers=False, batch_dim: int = 0):
     device = next((p.device for p in model.parameters()), torch.device("cpu"))
-    model = _add_quantized_activations_to_model_layer(model, config)
-    model = _add_pruning_to_model(model, config)
+    model = _add_quantized_activations_to_model_layer(model, config, batch_dim=batch_dim)
+    model = _add_pruning_to_model(model, config, batch_dim=batch_dim)
     if add_missing_quantizers:
         # Imported here (not at module top) to avoid a circular import: tracing.py
         # imports the layer classes defined in this module.
@@ -1467,7 +1483,7 @@ def _add_layer_specific_quantization_to_model(name, layer, config):
     return layer
 
 
-def _add_quantized_activations_to_model_layer(module, config, prefix=""):
+def _add_quantized_activations_to_model_layer(module, config, prefix="", batch_dim: int = 0):
     if not config.quantization_parameters.enable_quantization:
         return module
     quantize_input = config.quantization_parameters.quantize_input
@@ -1488,6 +1504,7 @@ def _add_quantized_activations_to_model_layer(module, config, prefix=""):
                 out_quant_bits=(0, i, f),
                 quantize_input=quantize_input,
                 quantize_output=quantize_output,
+                batch_dim=batch_dim,
             )
             relu = _add_layer_specific_quantization_to_model(full_name, relu, config)
             setattr(module, name, relu)
@@ -1500,6 +1517,7 @@ def _add_quantized_activations_to_model_layer(module, config, prefix=""):
                 out_quant_bits=(0, i, f),
                 quantize_input=quantize_input,
                 quantize_output=quantize_output,
+                batch_dim=batch_dim,
             )
             tanh = _add_layer_specific_quantization_to_model(full_name, tanh, config)
             setattr(module, name, tanh)
@@ -1560,7 +1578,7 @@ def _add_quantized_activations_to_model_layer(module, config, prefix=""):
             new_layer = _add_layer_specific_quantization_to_model(full_name, new_layer, config)
             setattr(module, name, new_layer)
         else:
-            layer = _add_quantized_activations_to_model_layer(layer, config, full_name)
+            layer = _add_quantized_activations_to_model_layer(layer, config, full_name, batch_dim=batch_dim)
     return module
 
 
@@ -1579,14 +1597,20 @@ def _replace_layer_with_pq_layer(module, name, full_name, layer, sparse_layer, c
     setattr(module, name, sparse_layer)
 
 
-def _add_pruning_to_model(module, config, prefix=""):
+def _add_pruning_to_model(module, config, prefix="", batch_dim: int = 0):
     quantize_input = config.quantization_parameters.quantize_input
     quantize_output = config.quantization_parameters.quantize_output
     for name, layer in module.named_children():
         full_name = f"{prefix}.{name}" if prefix else name
         if layer.__class__ is nn.Linear:
             sparse_layer = PQDense(
-                config, layer.in_features, layer.out_features, layer.bias is not None, quantize_input, quantize_output
+                config,
+                layer.in_features,
+                layer.out_features,
+                layer.bias is not None,
+                quantize_input,
+                quantize_output,
+                batch_dim=batch_dim,
             )
             _replace_layer_with_pq_layer(module, name, full_name, layer, sparse_layer, config)
         elif layer.__class__ in (nn.Conv1d, nn.Conv2d):
@@ -1639,7 +1663,7 @@ def _add_pruning_to_model(module, config, prefix=""):
             sparse_layer = _add_layer_specific_quantization_to_model(full_name, sparse_layer, config)
             setattr(module, name, sparse_layer)
         else:
-            _add_pruning_to_model(layer, config, full_name)
+            _add_pruning_to_model(layer, config, full_name, batch_dim=batch_dim)
     return module
 
 

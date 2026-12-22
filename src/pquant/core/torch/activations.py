@@ -10,6 +10,15 @@ from pquant.core.torch.quantizer import Quantizer
 T = TypeVar("T")
 
 
+def per_sample_shape(input_shape, batch_dim: int = 0) -> tuple[int, ...]:
+    """Replace ``batch_dim`` with 1 so EBOPs reflects per-sample cost regardless of batch size."""
+    ndim = len(input_shape)
+    resolved_dim = batch_dim if batch_dim >= 0 else ndim + batch_dim
+    if not 0 <= resolved_dim < ndim:
+        raise ValueError(f"batch_dim {batch_dim} out of range for input shape {tuple(input_shape)}")
+    return tuple(1 if i == resolved_dim else dim for i, dim in enumerate(input_shape))
+
+
 def hard_sigmoid(x):
     """Computes hard_sigmoid function that saturates between 0 and 1."""
     x = torch.tensor(0.5) * x + torch.tensor(0.5)
@@ -42,6 +51,7 @@ class PQActivation(nn.Module):
         quantize_input=True,
         quantize_output=False,
         enable_ebops=True,
+        batch_dim: int = 0,
     ):
         super().__init__()
         if isinstance(config, dict):
@@ -90,13 +100,14 @@ class PQActivation(nn.Module):
         self.quantize_input = quantize_input
         self.quantize_output = quantize_output
         self.enable_ebops = enable_ebops
+        self.batch_dim = batch_dim
         self.built = False
 
     def check_is_built(self, input_shape):
         if self.built:
             return
         self.built = True
-        self.input_shape = (1,) + input_shape[1:]
+        self.input_shape = per_sample_shape(input_shape, self.batch_dim)
         self.output_quantizer = Quantizer(
             k=self.k_output,
             i=self.i_output,
@@ -110,6 +121,7 @@ class PQActivation(nn.Module):
             granularity=self.config.quantization_parameters.granularity,
             block_size=self.block_size,
             dynamic_data_mode=self.dynamic_data_mode,
+            batch_dim=self.batch_dim,
         )
         self.input_quantizer = Quantizer(
             k=self.k_input,
@@ -124,6 +136,7 @@ class PQActivation(nn.Module):
             granularity=self.config.quantization_parameters.granularity,
             block_size=self.block_size,
             dynamic_data_mode=self.dynamic_data_mode,
+            batch_dim=self.batch_dim,
         )
         if self.use_hgq:
             self.input_quantizer.quantizer.build(input_shape)
@@ -240,6 +253,7 @@ class PQSoftmax(nn.Module):
         exp_out_quant_bits: tuple[T, T, T] = None,
         inv_in_quant_bits: tuple[T, T, T] = None,
         inv_out_quant_bits: tuple[T, T, T] = None,
+        batch_dim: int = 0,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -254,6 +268,7 @@ class PQSoftmax(nn.Module):
         self.stable = stable
         self.input_scaler = input_scaler
         self.parallelization_factor = parallelization_factor
+        self.batch_dim = batch_dim
         self.quantize_input = quantize_input
         self.quantize_output = quantize_output
         self.epsilon = 1e-7
@@ -323,7 +338,7 @@ class PQSoftmax(nn.Module):
         self.built = True
         ndim = len(input_shape)
         self.axes = tuple(sorted(a if a >= 0 else a + ndim for a in self._axis))
-        self.input_shape = (1,) + tuple(input_shape[1:])
+        self.input_shape = per_sample_shape(input_shape, self.batch_dim)
 
         def _data_quantizer(k, i, f):
             return Quantizer(
@@ -338,6 +353,7 @@ class PQSoftmax(nn.Module):
                 place="datalane",
                 block_size=self.block_size,
                 dynamic_data_mode=self.dynamic_data_mode,
+                batch_dim=self.batch_dim,
             )
 
         self.input_quantizer = _data_quantizer(self.k_input, self.i_input, self.f_input)

@@ -30,6 +30,7 @@ from pquant.layers import (  # noqa: E402
     PQWeightBiasBase,
     add_compression_layers,
     apply_final_compression,
+    get_ebops,
     get_layer_keep_ratio,
     get_model_losses,
     post_pretrain_functions,
@@ -2146,3 +2147,101 @@ def test_row_wise_quantization_non_power_of_two_width(config_pdp, granularity):
     assert torch.all((xq - x).abs() <= step_x / 2)
     assert torch.all((layer.weight[:, 8:] != 0) == per_block)
     torch.testing.assert_close(layer(x), F.linear(xq, layer.weight))
+
+
+@pytest.mark.parametrize("use_hgq", [False, True])
+@pytest.mark.parametrize("bias", [False, True])
+def test_ebops_dense_batch_invariance_with_batch_dim(config_pdp, use_hgq, bias):
+    """EBOPs for non-dim-0 batch layouts such as (seq_len, batch, features) must be batch-invariant."""
+    cfg = config_pdp
+    cfg.pruning_parameters.enable_pruning = False
+    cfg.quantization_parameters.enable_quantization = True
+    cfg.quantization_parameters.use_high_granularity_quantization = use_hgq
+    cfg.quantization_parameters.granularity = "per_weight" if use_hgq else "per_tensor"
+    cfg.quantization_parameters.quantize_input = True
+    cfg.quantization_parameters.quantize_output = False
+    cfg.quantization_parameters.default_data_integer_bits = 4.0
+    cfg.quantization_parameters.default_data_fractional_bits = 11.0
+    cfg.quantization_parameters.default_data_keep_negatives = 1.0
+    cfg.quantization_parameters.default_weight_integer_bits = 0.0
+    cfg.quantization_parameters.default_weight_fractional_bits = 5.0
+    cfg.quantization_parameters.default_weight_keep_negatives = 1.0
+
+    seq_len, d_in, d_out = 16, 8, 6
+    observed = []
+    for batch in (1, 8, 32):
+        x = torch.randn(seq_len, batch, d_in)
+        model = add_compression_layers(nn.Sequential(nn.Linear(d_in, d_out, bias=bias)), cfg, x.shape, batch_dim=1)
+        with torch.no_grad():
+            model(x)
+        observed.append(get_ebops(model).item())
+
+    expected_mac_ebops = seq_len * d_in * d_out * 6 * 16
+    expected_bias_ebops = seq_len * d_out * 6 if bias else 0
+    assert observed == [pytest.approx(expected_mac_ebops + expected_bias_ebops)] * 3
+
+
+@pytest.mark.parametrize("bias", [False, True])
+def test_ebops_conv1d_and_conv2d_spatial_extent_and_bias(config_pdp, bias):
+    """Conv EBOPs must sum across all output spatial positions and size bias by output elements."""
+    cfg = config_pdp
+    cfg.pruning_parameters.enable_pruning = False
+    cfg.quantization_parameters.enable_quantization = True
+    cfg.quantization_parameters.use_high_granularity_quantization = False
+    cfg.quantization_parameters.quantize_input = True
+    cfg.quantization_parameters.quantize_output = False
+    cfg.quantization_parameters.default_data_integer_bits = 4.0
+    cfg.quantization_parameters.default_data_fractional_bits = 11.0
+    cfg.quantization_parameters.default_data_keep_negatives = 1.0
+    cfg.quantization_parameters.default_weight_integer_bits = 0.0
+    cfg.quantization_parameters.default_weight_fractional_bits = 5.0
+    cfg.quantization_parameters.default_weight_keep_negatives = 1.0
+
+    # Conv1d with C_in != C_out, kernel=3, stride=2: out_len = (33 - 3) // 2 + 1 = 16
+    x1 = torch.randn(2, 3, 33)
+    m1 = add_compression_layers(nn.Sequential(nn.Conv1d(3, 8, kernel_size=3, stride=2, bias=bias)), cfg, x1.shape)
+    with torch.no_grad():
+        m1(x1)
+    expected_1d = (8 * 16 * (3 * 3) * 6 * 16) + ((8 * 16 * 6) if bias else 0)
+    assert get_ebops(m1).item() == pytest.approx(expected_1d)
+
+    # Conv2d with padding=1, stride=2: out_hw = ((8 + 2 - 3) // 2 + 1) ** 2 = 4 * 4 = 16
+    x2 = torch.randn(2, 4, 8, 8)
+    m2 = add_compression_layers(nn.Sequential(nn.Conv2d(4, 6, kernel_size=3, padding=1, stride=2, bias=bias)), cfg, x2.shape)
+    with torch.no_grad():
+        m2(x2)
+    # Zero-padded border elements contribute 0 bits, so expected MACs equal conv2d(ones, ones).
+    valid_macs = int(F.conv2d(torch.ones(1, 4, 8, 8), torch.ones(6, 4, 3, 3), stride=2, padding=1).sum().item())
+    expected_2d = (valid_macs * 6 * 16) + ((6 * 16 * 6) if bias else 0)
+    assert get_ebops(m2).item() == pytest.approx(expected_2d)
+
+    # Grouped Conv1d: groups=2 splits channels per filter so C_in // groups = 2
+    xg = torch.randn(1, 4, 10)
+    mg = add_compression_layers(nn.Sequential(nn.Conv1d(4, 6, kernel_size=3, groups=2, bias=bias)), cfg, xg.shape)
+    with torch.no_grad():
+        mg(xg)
+    expected_grouped = (6 * 8 * (2 * 3) * 6 * 16) + ((6 * 8 * 6) if bias else 0)
+    assert get_ebops(mg).item() == pytest.approx(expected_grouped)
+
+
+def test_ebops_include_mask_moves_cpu_mask_to_weight_device(config_pdp):
+    """_masked_weight_bits must handle pruning masks left on CPU when weights run on another device."""
+    cfg = config_pdp
+    cfg.pruning_parameters.enable_pruning = True
+    cfg.quantization_parameters.enable_quantization = True
+    cfg.quantization_parameters.use_high_granularity_quantization = False
+
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+    elif torch.backends.mps.is_available():
+        device = torch.device("mps")
+    else:
+        pytest.skip("requires GPU/MPS device to test cross-device pruning mask handling")
+
+    x = torch.randn(2, IN_FEATURES, device=device)
+    model = add_compression_layers(nn.Sequential(nn.Linear(IN_FEATURES, OUT_FEATURES)), cfg, (2, IN_FEATURES)).to(device)
+    with torch.no_grad():
+        model(x)
+    ebops = get_ebops(model)
+    assert ebops.device.type == device.type
+    assert ebops.item() > 0
